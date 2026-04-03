@@ -1,86 +1,95 @@
-/**
- * Cloudflare Email Routing Worker — 使用 postal-mime 解析邮件
- *
- * 部署方式：
- *   cd cloudflare-worker
- *   npm install
- *   npx wrangler deploy
- *
- * Worker 绑定配置（wrangler.toml 或 Cloudflare Dashboard）：
- *   WEBHOOK_URL    — Next.js Webhook 地址，如 https://m2u.io/api/webhook/email
- *   WEBHOOK_SECRET — 与 Next.js 侧一致的 HMAC 签名密钥
- *
- * 支持多域名：在 Cloudflare Email Routing 中将所有绑定域名的
- * "Catch-all" 规则都指向本 Worker 即可。
- */
-
 import PostalMime from "postal-mime";
 
-export default {
-  /**
-   * @param {EmailMessage} message  Cloudflare 传入的邮件对象
-   * @param {Record<string, string>} env  Worker 环境变量
-   * @param {ExecutionContext} ctx  执行上下文
-   */
-  async email(message, env, ctx) {
-    // ── 1. 读取原始邮件字节流 ─────────────────────────────────────────────────
-    // message.raw 是 ReadableStream<Uint8Array>，用 Response 包装后统一读取
-    const rawBuffer = await new Response(message.raw).arrayBuffer();
+function resolveConfig(env) {
+  const configuredUrl = env.WEBHOOK_URL?.trim();
+  const secret = env.WEBHOOK_SECRET?.trim();
 
-    // ── 2. 用 postal-mime 解析 ────────────────────────────────────────────────
-    // postal-mime 正确处理：
-    //   - Base64 / Quoted-Printable 编码
-    //   - multipart/mixed、multipart/alternative 嵌套
-    //   - 各种字符集（UTF-8、GBK、ISO-8859-1 等）
-    //   - 附件（本项目暂只存储文本/HTML，附件元数据忽略）
-    const email = await new PostalMime().parse(rawBuffer);
+  if (!configuredUrl) {
+    throw new Error("[Worker] Missing WEBHOOK_URL");
+  }
 
-    // ── 3. 收集原始头部（方便调试和扩展） ─────────────────────────────────────
-    /** @type {Record<string, string>} */
-    const headers = {};
-    try {
-      for (const [k, v] of message.headers.entries()) {
-        headers[k.toLowerCase()] = v;
-      }
-    } catch {
-      // headers 可能不可枚举，忽略
+  if (!secret) {
+    throw new Error("[Worker] Missing WEBHOOK_SECRET");
+  }
+
+  const webhookUrl = new URL(configuredUrl);
+  if (webhookUrl.pathname === "/") {
+    webhookUrl.pathname = "/api/webhook/email";
+  }
+
+  return {
+    secret,
+    webhookUrl: webhookUrl.toString(),
+    webhookHost: webhookUrl.host,
+  };
+}
+
+async function signPayload(payload, secret) {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const signatureBuffer = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(payload)
+  );
+
+  return (
+    "sha256=" +
+    Array.from(new Uint8Array(signatureBuffer))
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("")
+  );
+}
+
+function buildPayload(message, email) {
+  const headers = {};
+
+  try {
+    for (const [key, value] of message.headers.entries()) {
+      headers[key.toLowerCase()] = value;
     }
+  } catch {
+    // Cloudflare may not always expose enumerable headers.
+  }
 
-    // ── 4. 构建 Webhook Payload ───────────────────────────────────────────────
-    const payload = JSON.stringify({
-      from: {
-        address: email.from?.address ?? message.from,
-        name: email.from?.name ?? null,
-      },
-      to: message.to,
-      subject: email.subject ?? "(no subject)",
-      text: email.text ?? null,
-      html: email.html ?? null,
-      headers,
-    });
+  return JSON.stringify({
+    from: {
+      address: email.from?.address ?? message.from,
+      name: email.from?.name ?? null,
+    },
+    to: message.to,
+    subject: email.subject ?? "(no subject)",
+    text: email.text ?? null,
+    html: email.html ?? null,
+    headers,
+  });
+}
 
-    // ── 5. 计算 HMAC-SHA256 签名 ──────────────────────────────────────────────
-    const encoder = new TextEncoder();
-    const cryptoKey = await crypto.subtle.importKey(
-      "raw",
-      encoder.encode(env.WEBHOOK_SECRET),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign"]
-    );
-    const sigBuffer = await crypto.subtle.sign(
-      "HMAC",
-      cryptoKey,
-      encoder.encode(payload)
-    );
-    const signature =
-      "sha256=" +
-      Array.from(new Uint8Array(sigBuffer))
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("");
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "Cache-Control": "no-store",
+      "Content-Type": "application/json; charset=utf-8",
+    },
+  });
+}
 
-    // ── 6. POST 到 Next.js Webhook ────────────────────────────────────────────
-    const resp = await fetch(env.WEBHOOK_URL, {
+export default {
+  async email(message, env) {
+    const config = resolveConfig(env);
+    const rawBuffer = await new Response(message.raw).arrayBuffer();
+    const email = await new PostalMime().parse(rawBuffer);
+    const payload = buildPayload(message, email);
+    const signature = await signPayload(payload, config.secret);
+
+    const response = await fetch(config.webhookUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -89,17 +98,47 @@ export default {
       body: payload,
     });
 
-    if (!resp.ok) {
-      const body = await resp.text().catch(() => "");
-      // 抛出异常让 Cloudflare 自动重试投递
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
       throw new Error(
-        `[Worker] Webhook failed ${resp.status} ${resp.statusText}: ${body}`
+        `[Worker] Webhook failed ${response.status} ${response.statusText}: ${body.slice(0, 500)}`
       );
     }
 
     console.log(
-      `[Worker] Delivered: ${message.from} → ${message.to} | ${email.subject ?? "(no subject)"}`
+      `[Worker] Delivered ${message.from} -> ${message.to} via ${config.webhookHost}`
     );
   },
-};
 
+  async fetch(request, env) {
+    if (request.method !== "GET") {
+      return new Response("Method Not Allowed", {
+        status: 405,
+        headers: { Allow: "GET" },
+      });
+    }
+
+    try {
+      const config = resolveConfig(env);
+
+      return json({
+        ok: true,
+        service: "m2u-email-worker",
+        webhookHost: config.webhookHost,
+        webhookUrl: config.webhookUrl,
+        secretConfigured: true,
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      return json(
+        {
+          ok: false,
+          service: "m2u-email-worker",
+          error: error instanceof Error ? error.message : "Unknown worker error",
+          checkedAt: new Date().toISOString(),
+        },
+        500
+      );
+    }
+  },
+};
