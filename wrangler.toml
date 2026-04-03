@@ -1,4 +1,4 @@
-name = "m2u-email-worker"
+name = "m2umail"
 main = "email-worker.js"
 compatibility_date = "2024-09-23"
 # postal-mime 使用 Node.js 内置 API（TextDecoder 等），需要开启兼容层
