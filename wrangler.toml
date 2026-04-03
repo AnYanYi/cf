@@ -1,4 +1,4 @@
-name = "m2u-email-worker"
+name = "m2umail"
 main = "email-worker.js"
 compatibility_date = "2024-09-23"
 node_compat = true
